@@ -56,6 +56,7 @@ const login = async (req, res) => {
     }
 
     // Create JWT Token
+    // where jwt token is store => local storage in frontend, and in backend we will verify the token for protected routes
     const token = jwt.sign(
       { 
         id: user._id 

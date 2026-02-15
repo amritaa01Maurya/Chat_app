@@ -9,6 +9,7 @@ const authRoutes = require('./routes/auth')
 
 const messageRoutes = require('./routes/message')
 const Message = require('./models/Message')
+const PrivateMessage = require('./models/PrivateMessage')
 
 dotenv.config();
 const app = express();
@@ -53,17 +54,38 @@ app.use('/api/auth', authRoutes);
 
 // message routes
 app.use('/api/messages', messageRoutes)
+
+// to get private history between two users
+app.get('/api/private-messages/:user1/:user2', async (req, res) => {
+    try {
+        const { user1, user2 } = req.params;
+        const messages = await PrivateMessage.find({
+            $or: [
+                { sender: user1, receiver: user2 },
+                { sender: user2, receiver: user1 }
+            ]
+        }).sort({ createdAt: 1 });
+        res.json(messages);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
   
+// track online users (username -> socketId)
+const onlineUsers = new Map();
 
 io.on('connection', (socket) => {
-    console.log(`Socket connected: ${socket.id}`)
-
+    
     socket.on('join_room', (username) => {
-        socket.username = username // store username in socket object
+        socket.username = username 
+        onlineUsers.set(username, socket.id); // map user to socket id
+        
+        // broadcast updated user list to everyone
+        io.emit('user_list', Array.from(onlineUsers.keys()));
         console.log(`${username} joined the chat`)
     })
 
-    // save to db before emitting
+    // handle public messages
     socket.on('send_msg', async (data) => {
         try {
             const newMessage = new Message({
@@ -71,17 +93,53 @@ io.on('connection', (socket) => {
                 msg: data.msg,
                 time: data.time
             });
-
-            // save to db
             const savedMessage = await newMessage.save();
-        
-            // console.log("Server received:", data);
-            io.emit('received_msg', savedMessage) // broadcast the saved msg to all clients
+            io.emit('received_msg', savedMessage) 
         } catch (err) {
             console.error("Error saving message:", err);
         }
     })
+
+    // handle private messages
+    socket.on('send_private_msg', async (data) => {
+        try {
+            const newPrivateMessage = new PrivateMessage({
+                sender: data.sender,
+                receiver: data.receiver,
+                msg: data.msg,
+                time: data.time
+            });
+            
+            await newPrivateMessage.save();
+
+            // send to receiver if online
+            const receiverSocketId = onlineUsers.get(data.receiver);
+            if (receiverSocketId) {
+                io.to(receiverSocketId).emit('received_private_msg', newPrivateMessage);
+            }
+
+            // send back to sender (so it shows on their screen)
+            socket.emit('received_private_msg', newPrivateMessage);
+
+        } catch (err) {
+            console.error("Error private message:", err);
+        }
+    });
+
+    socket.on('disconnect', () => {
+        if (socket.username) {
+            const currentSocketId = onlineUsers.get(socket.username);
+            
+            // CRITICAL FIX: Only delete the user if the disconnecting socket 
+            // is the CURRENT active socket. If it's an old one, ignore it.
+            if (currentSocketId === socket.id) {
+                onlineUsers.delete(socket.username);
+                io.emit('user_list', Array.from(onlineUsers.keys())); 
+            }
+        }
+    });
 })
+
 
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {

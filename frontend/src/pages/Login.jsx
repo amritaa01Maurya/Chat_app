@@ -49,6 +49,7 @@ function Login({ setToken, setUsername }) {
         </h2>
         
         <form onSubmit={handleSubmit} className="space-y-4">
+          {/*  show username field only for signup */}
           {!isLogin && (
             <div>
               <label className="block text-sm font-medium text-gray-700">Username</label>
