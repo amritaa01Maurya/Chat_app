@@ -82,4 +82,25 @@ const login = async (req, res) => {
 };
 
 
-module.exports = { signup, login }
+// saves the public key to the db
+const updatePublicKey = async (req, res) => {
+    try {
+        const { username, publicKey } = req.body;
+        // assumes you have a User model imported
+        await User.findOneAndUpdate({ username }, { publicKey });
+        res.json({ msg: "key updated" });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+// fetches public key for offline users
+const getPublicKey = async (req, res) => {
+    try {
+        const user = await User.findOne({ username: req.params.username });
+        res.json({ publicKey: user ? user.publicKey : null });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+module.exports = { signup, login, updatePublicKey, getPublicKey}

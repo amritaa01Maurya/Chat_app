@@ -1,4 +1,5 @@
 const Message = require('../models/Message');
+const PrivateMessage = require('../models/PrivateMessage');
     
 const getMessage = async (req, res) => {
     try {
@@ -35,4 +36,19 @@ const deleteMessage = async (req, res)=>{
   }
 }
 
-module.exports = { getMessage, deleteMessage};
+const getPrivateMessages =  async (req, res) => {
+    try {
+        const { user1, user2 } = req.params;
+        const messages = await PrivateMessage.find({
+            $or: [
+                { sender: user1, receiver: user2 },
+                { sender: user2, receiver: user1 }
+            ]
+        }).sort({ createdAt: 1 });
+        res.json(messages);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+module.exports = { getMessage, deleteMessage, getPrivateMessages};

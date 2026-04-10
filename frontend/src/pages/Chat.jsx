@@ -1,8 +1,22 @@
 import React, { useState, useEffect, useRef } from "react";
 import io from "socket.io-client";
 import axios from "axios";
+import { decryptMessage, encryptMessage, generateKeyPair } from "../utils/crypto";
 
 let socket;
+
+
+// retrieves keys from storage so history survives a page refresh
+const getStoredKeys = () => {
+  const pub = localStorage.getItem("e2ee_pub");
+  const sec = localStorage.getItem("e2ee_sec");
+  if (pub && sec) return { publicKey: pub, secretKey: sec };
+  
+  const newKeys = generateKeyPair();
+  localStorage.setItem("e2ee_pub", newKeys.publicKey);
+  localStorage.setItem("e2ee_sec", newKeys.secretKey);
+  return newKeys;
+};
 
 function Chat({ username, handleLogout }) {
   const [message, setMessage] = useState("");
@@ -11,21 +25,49 @@ function Chat({ username, handleLogout }) {
   const [privateChats, setPrivateChats] = useState({}); 
   const [onlineUsers, setOnlineUsers] = useState([]);
   const [selectedUser, setSelectedUser] = useState(null); 
+  const [myKeys, setMyKeys] = useState(null); 
 
 
   const bottomRef = useRef(null);
+  const myKeysRef = useRef(null);
+  const onlineUsersRef = useRef([]);
+
+  useEffect(() => { 
+    myKeysRef.current = myKeys; 
+}, [myKeys]);
+
+  useEffect(() => { 
+    onlineUsersRef.current = onlineUsers; 
+}, [onlineUsers]);
+
 
   const API_URL = import.meta.env.VITE_API_URL
 
   useEffect(() => {
+    // generate keys
+    const keys = getStoredKeys()
+    setMyKeys(keys)
+
+    // save public key to the db so offline users can find it later
+    axios.put(`${API_URL}/api/auth/update-key`, {
+        username: username,
+        publicKey: keys.publicKey
+    }).catch(err => console.log("failed to save key to db", err));
+
+
     socket = io(API_URL, { 
       transports: ['websocket'] 
     });
 
-    console.log("🔌 Attempting to connect to server...", API_URL);
+    // console.log("🔌 Attempting to connect to server...", API_URL);
 
     socket.on("connect", () => {
-      console.log("✅ Connected to server with ID:", socket.id);
+    //   console.log("✅ Connected to server with ID:", socket.id);
+        // send public key to server
+        socket.emit('join_room', {
+            username: username,
+            publicKey: keys.publicKey
+        })
     });
 
     // fetch global history from backend
@@ -35,7 +77,6 @@ function Chat({ username, handleLogout }) {
       })
       .catch((err) => console.log("Error loading history:", err));
 
-    socket.emit("join_room", username);
 
     // listen for new messages
     socket.on("received_msg", (data) => {
@@ -43,19 +84,45 @@ function Chat({ username, handleLogout }) {
       setGlobalChat((prev) => [...prev, data]);
     });
 
+    // decrypt msg
     socket.on("received_private_msg", (data) => {
       // determine who the other person is
-      const otherUser = data.sender === username ? data.receiver : data.sender;
+      const otherUsername = data.sender === username ? data.receiver : data.sender;
       
-      setPrivateChats(prev => {
-        const existing = prev[otherUser] || [];
-        return { ...prev, [otherUser]: [...existing, data] };
+      const currentUsers = onlineUsersRef.current;
+      const currentKeys = myKeysRef.current;
+
+      const otherUser = currentUsers.find(u => {
+        const uName = typeof u === 'string' ? u : u.username;
+        return uName === otherUsername;
       });
+
+      let displayMsg = data.msg;
+
+      // decrypt using sender's public key
+      if (otherUser && currentKeys?.secretKey) {
+        try {
+          const pubKey = typeof otherUser === 'string' ? null : otherUser.publicKey;
+          if (pubKey) {
+            displayMsg = decryptMessage(data.msg, currentKeys.secretKey, pubKey);
+          }
+        } catch (e) {
+          displayMsg = "[Error decrypting message]";
+        }
+      }
+
+        // save msg
+        const decryptedData = { ...data, msg: displayMsg };
+
+        setPrivateChats(prev => {
+            const existing = prev[otherUsername] || [];
+            return { ...prev, [otherUsername]: [...existing, decryptedData] };
+        });
     });
 
 
     socket.on("message_deleted", (id) => {
-      console.log("🗑️ Message deleted with ID:", id);
+    //   console.log("🗑️ Message deleted with ID:", id);
       setGlobalChat((prev)=> prev.filter(msg => msg._id !== id))
     });
 
@@ -67,13 +134,46 @@ function Chat({ username, handleLogout }) {
     return () => socket.disconnect();
   }, [username, API_URL]);
 
+
   // load private history when selecting a user
   useEffect(() => {
     if (selectedUser) {
         if (!privateChats[selectedUser]) {
-            axios.get(`${API_URL}/api/private-messages/${username}/${selectedUser}`)
-                .then(res => {
-                    setPrivateChats(prev => ({ ...prev, [selectedUser]: res.data }));
+            axios.get(`${API_URL}/api/messages/private/${username}/${selectedUser}`)
+                .then(async (res) => {
+                    // check memory first
+                    let pubKey = null;
+                    const otherUserObj = onlineUsersRef.current.find(u => (u.username || u) === selectedUser);
+                    
+                    if (otherUserObj?.publicKey) {
+                        pubKey = otherUserObj.publicKey;
+                    } else {
+                        // user is offline, fetch key from db
+                        try {
+                            const keyRes = await axios.get(`${API_URL}/api/auth/key/${selectedUser}`);
+                            pubKey = keyRes.data.publicKey;
+                        } catch (err) {
+                            console.log("failed to fetch offline key");
+                        }
+                    }
+
+                    const decryptedHistory = res.data.map(msgData => {
+                        let decryptedText = msgData.msg;
+
+                        if (pubKey && myKeysRef.current?.secretKey) {
+                            try { 
+                                decryptedText = decryptMessage(msgData.msg, myKeysRef.current.secretKey, pubKey); 
+                            } catch(e) {
+                                decryptedText = "🔒 [Decryption failed - Keys changed]";
+                            }
+                        } else if (!pubKey) {
+                            decryptedText = "🔒 [Missing key in DB]";
+                        }
+                        
+                        return { ...msgData, msg: decryptedText };
+                    });
+
+                    setPrivateChats(prev => ({ ...prev, [selectedUser]: decryptedHistory }));
                 })
                 .catch(err => console.log(err));
         }
@@ -85,17 +185,40 @@ function Chat({ username, handleLogout }) {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [globalChat, privateChats, selectedUser]);
 
-  const sendMessage = () => {
+//   encrypts private msg before broadcasting
+  const sendMessage = async () => {
     if (!message.trim()) return
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     if (selectedUser) {
-      // send private message
-      socket.emit("send_private_msg", {
-            sender: username,
-            receiver: selectedUser,
-            msg: message,
-            time
-        });
+        let receiverPubKey = null;
+        const receiver = onlineUsers.find(u => (typeof u === 'string' ? u : u.username) === selectedUser);
+        
+        // try memory first, then fallback to db if sending to offline user
+        if (receiver?.publicKey) {
+            receiverPubKey = receiver.publicKey;
+        } else {
+            try {
+                const keyRes = await axios.get(`${API_URL}/api/auth/key/${selectedUser}`);
+                receiverPubKey = keyRes.data.publicKey;
+            } catch (err) {
+                console.log("failed to fetch offline key for sending");
+            }
+        }
+
+        if (myKeys?.secretKey && receiverPubKey) {
+            const encryptedMsg = encryptMessage(message, myKeys.secretKey, receiverPubKey);
+            
+            // send private message
+            socket.emit("send_private_msg", {
+                sender: username,
+                receiver: selectedUser,
+                msg: encryptedMsg,  // send encrypted msg
+                time
+            });
+        }else{
+            alert("Cannot encrypt: Receiver public key missing.")
+            return;
+        }
     } else {
       // send global message
       socket.emit("send_msg", {
@@ -117,19 +240,23 @@ function Chat({ username, handleLogout }) {
         setGlobalChat((prev) => prev.filter(msg => msg._id !== id));
       }
     } catch (error) {
-      console.log("Error deleting message:", error);
+    //   console.log("Error deleting message:", error);
       alert("Failed to delete message.");
     }
   };
 
-  // get current chat (global or private)
-  const currentChat = selectedUser ? (privateChats[selectedUser] || []) : globalChat;
-  const visibleUsers = onlineUsers.filter(u => u !== username);
+    // get current chat (global or private)
+    const currentChat = selectedUser ? (privateChats[selectedUser] || []) : globalChat;
+    const visibleUsers = onlineUsers.filter(u => {
+        const name = typeof u === 'string' ? u : u.username;
+        return name !== username;
+    });
+
+    const getUsername = (userObj) => typeof userObj === 'string' ? userObj : userObj.username;
 
   return (
     <div className="flex flex-col items-center justify-center h-[100dvh] bg-gray-100 md:p-4">
       
-      {/* Container: Increased max-width (md:max-w-5xl) to fit Sidebar + Chat comfortably */}
       <div className="w-full h-full md:max-w-5xl md:h-[85vh] bg-white md:rounded-lg shadow-xl overflow-hidden flex">
         
         {/* --- LEFT SIDEBAR (Desktop Only) --- */}
@@ -148,16 +275,19 @@ function Chat({ username, handleLogout }) {
 
                 {/* User List */}
                 {visibleUsers.length === 0 && <div className="p-4 text-sm text-gray-500 italic">No one else is online.</div>}
-                {visibleUsers.map(user => (
-                    <div 
-                        key={user}
-                        onClick={() => setSelectedUser(user)}
-                        className={`p-4 cursor-pointer border-b hover:bg-gray-200 transition flex items-center justify-between ${selectedUser === user ? 'bg-blue-100 border-l-4 border-blue-500' : ''}`}
-                    >
-                        <span className="text-gray-700">{user}</span>
-                        <div className="w-2 h-2 bg-green-500 rounded-full shadow-[0_0_5px_rgba(0,255,0,0.8)]"></div>
-                    </div>
-                ))}
+                {visibleUsers.map(user => {
+                    const uname = getUsername(user);
+                    return(
+                        <div 
+                            key={uname}
+                            onClick={() => setSelectedUser(uname)}
+                            className={`p-4 cursor-pointer border-b hover:bg-gray-200 transition flex items-center justify-between ${selectedUser === user ? 'bg-blue-100 border-l-4 border-blue-500' : ''}`}
+                        >
+                            <span className="text-gray-700">{uname}</span>
+                            <div className="w-2 h-2 bg-green-500 rounded-full shadow-[0_0_5px_rgba(0,255,0,0.8)]"></div>
+                        </div>
+                    )
+                })}
             </div>
             {/* Desktop Logout (Moved to bottom of sidebar) */}
             <div className="p-4 border-t bg-gray-100 flex flex-col gap-3">
@@ -192,7 +322,10 @@ function Chat({ username, handleLogout }) {
                         onChange={(e) => setSelectedUser(e.target.value || null)}
                     >
                         <option value="">🌍 Global Chat</option>
-                        {visibleUsers.map(u => <option key={u} value={u}>👤 {u}</option>)}
+                        {visibleUsers.map(u => {
+                            const uname = getUsername(u);
+                            return <option key={uname} value={uname}>👤 {uname}</option>
+                        })}
                     </select>
                 </div>
 
